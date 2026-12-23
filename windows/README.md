@@ -179,21 +179,19 @@ timer. The wrapper uses the host's existing Docker administration capability;
 Windows guests still receive only explicit KVM/VFIO devices.
 
 Acquisition verifies the connected single-slot scheduler and the current native
-reservation or accepted GitHub worker, journals original bindings, then persists
-conditional scheduler pause before stopping display services and assigning VFIO.
-The scheduler must support `jy admission --enabled BOOL --if-config-sha256 SHA
---if-config-mtime-ns NS [--check-only]` in both its CLI and daemon (JY 0.9.55 or
-later). The daemon compares the saved configuration and updates admission under
-the same lock used by operator controls. Acquisition probes this contract before
-creating a journal or changing a device; older installations fail without a handoff.
-A 2-hour lease and
-owner PID/start-time/boot identity let the independent timer recover abandoned
-allocations. Recovery stops only containers labeled for that lease, restores
-bindings and display services, and verifies native GPU discovery before a
-conditional resume using the exact pause receipt.
-Intervening operator configuration changes or restoration failures preserve
-quarantine. The root journal survives job cancellation and reboot. Physical
-passthrough, reset and recovery still require qualification on each host type.
+reservation or accepted GitHub worker. It journals the original bindings and
+publishes a persistent hold at `/etc/mesh-windows/admission-hold`. Before changing
+any driver bindings, the helper waits for JY and Pilot to acknowledge the hold
+and verifies the reservation owner again. Upgrade both JY and Pilot before
+installing this helper. Missing acknowledgement aborts the handoff.
+
+The independent timer uses the lease deadline and the owner's PID, start time
+and boot identity to recover abandoned reservations. Recovery stops the lease's
+containers, restores bindings and display services, and verifies native GPU
+discovery before clearing the matching hold. An operator's pause, drain, or
+quota edit stays in effect. If hardware restoration fails, the hold survives
+a reboot and continues to block new jobs. Finish or reconcile a legacy
+reservation before upgrading the helper.
 
 Call acquisition with `--expected-host-sha256` equal to the SHA-256 of `host.py`
 from the admitted recipe. This prevents an older installed helper from accepting
