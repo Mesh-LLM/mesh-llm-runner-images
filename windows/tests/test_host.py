@@ -208,17 +208,15 @@ class Recovery(unittest.TestCase):
         args = argparse.Namespace(gpu=gpu.name, lease='run_test', owner_pid=22, work=None,
                                   expected_host_sha256=host.hashlib.sha256(Path(host.__file__).read_bytes()).hexdigest())
 
-        def pause(config, enabled, snapshot, *, check_only=False):
-            self.assertFalse(enabled)
-            self.assertEqual(host.digest(self.config_file), snapshot)
-            if not check_only:
-                self.config_file.write_text('enabled = false\ndrain = false\n')
-            return host.digest(self.config_file)
+        hold = self.root / 'admission-hold'
+
+        def publish(_, token):
+            hold.write_text(json.dumps(token))
 
         def bind(*_):
             journal = json.loads((self.root / 'active.json').read_text())
             self.assertEqual(journal['bindings'], {gpu.name: 'nvidia', audio.name: None})
-            self.assertEqual(journal['paused_config'], host.digest(self.config_file))
+            self.assertEqual(json.loads(hold.read_text()), journal['hold'])
             raise RuntimeError('injected bind failure')
 
         with patch.object(host, 'STATE', self.root), patch.object(host, 'PCI', self.root), \
@@ -226,12 +224,45 @@ class Recovery(unittest.TestCase):
                 patch.object(host, 'gpu_devices', return_value=('12', [gpu.name, audio.name])), \
                 patch.object(host, 'native_probe'), patch.object(host, 'command'), \
                 patch.object(host.subprocess, 'run', return_value=argparse.Namespace(returncode=1)), \
-                patch.object(host, 'refuse_open_devices'), patch.object(host, 'conditional_admission', pause), \
+                patch.object(host, 'refuse_open_devices'), patch.object(host, 'HOLD', hold), patch.object(host, 'publish_hold', publish), \
                 patch.object(host, 'set_driver', bind):
             with self.assertRaisesRegex(RuntimeError, 'injected bind failure'):
                 host.acquire(self.config, args)
         self.assertTrue((self.root / 'active.json').exists())
-        self.assertIn('enabled = false', self.config_file.read_text())
+        self.assertIn('enabled = true', self.config_file.read_text())
+
+    def test_recovery_clears_only_the_hold_after_config_changes(self):
+        hold = self.root / 'admission-hold'
+        token = 'a' * 32
+        updated = 'enabled = false\ndrain = true\n[quota]\nmax_slots = 2\n'
+        self.config_file.write_text(updated)
+        self.journal.update(hold=token, phase='paused')
+        hold.write_text(json.dumps(token))
+        with patch.object(host, 'STATE', self.root), patch.object(host, 'HOLD', hold), \
+                patch.object(host, 'command', return_value=''), patch.object(host, 'jy') as jy, \
+                patch.object(host, 'native_probe', side_effect=RuntimeError('GPU absent')):
+            with self.assertRaisesRegex(RuntimeError, 'GPU absent'):
+                host.restore(self.config, self.journal)
+            self.assertEqual(json.loads(hold.read_text()), token)
+            jy.assert_not_called()
+        with patch.object(host, 'STATE', self.root), patch.object(host, 'HOLD', hold), \
+                patch.object(host, 'command', return_value=''), patch.object(host, 'jy') as jy, \
+                patch.object(host, 'native_probe'):
+            host.restore(self.config, self.journal)
+            host.restore(self.config, self.journal)
+            jy.assert_not_called()
+        self.assertFalse(hold.exists())
+        self.assertEqual(self.config_file.read_text(), updated)
+
+    def test_stale_recovery_cannot_clear_a_newer_hold(self):
+        hold = self.root / 'admission-hold'
+        current = 'b' * 32
+        hold.write_text(json.dumps(current))
+        self.journal.update(hold='a' * 32, phase='recovered')
+        with patch.object(host, 'STATE', self.root), patch.object(host, 'HOLD', hold):
+            with self.assertRaisesRegex(RuntimeError, 'another reservation'):
+                host.restore(self.config, self.journal)
+        self.assertEqual(json.loads(hold.read_text()), current)
 
     def test_operator_drain_during_docker_stop_cannot_resume(self):
         def command(*args, **kwargs):
@@ -289,19 +320,32 @@ class Recovery(unittest.TestCase):
         jy.assert_not_called()
         bind.assert_not_called()
 
-    def test_old_scheduler_is_rejected_before_journaling_or_pci_handoff(self):
+    def test_unacknowledged_hold_keeps_original_pci_bindings(self):
         self.config_file.write_text('enabled = true\ndrain = false\n')
+        hold = self.root / 'admission-hold'
         args = argparse.Namespace(gpu='0000:01:00.0', lease='run_test', work=None,
                                   expected_host_sha256=host.hashlib.sha256(Path(host.__file__).read_bytes()).hexdigest())
-        with patch.object(host, 'STATE', self.root), patch.object(host, 'verify_reservation'), \
+        original_stat = Path.stat
+
+        def root_directory(path, **kwargs):
+            if path == self.root:
+                return argparse.Namespace(st_uid=0, st_mode=0o755)
+            return original_stat(path, **kwargs)
+
+        with patch.object(host, 'STATE', self.root), patch.object(host, 'HOLD', hold), \
+                patch.object(host, 'verify_reservation', return_value={'pid': 22}), \
                 patch.object(host, 'gpu_devices', return_value=('12', [])), \
                 patch.object(host, 'native_probe'), patch.object(host, 'set_driver') as bind, \
-                patch.object(host, 'conditional_admission', side_effect=RuntimeError('old daemon')) as admission:
-            with self.assertRaisesRegex(RuntimeError, 'old daemon'):
+                patch.object(host, 'jy', return_value='old daemon'), \
+                patch.object(host.time, 'monotonic', side_effect=[0, 0, 61]), \
+                patch.object(host.time, 'sleep'), \
+                patch.object(Path, 'stat', root_directory):
+            with self.assertRaisesRegex(RuntimeError, 'did not acknowledge'):
                 host.acquire(self.config, args)
-        admission.assert_called_once_with(self.config, False, host.digest(self.config_file), check_only=True)
         bind.assert_not_called()
-        self.assertFalse((self.root / 'active.json').exists())
+        journal = json.loads((self.root / 'active.json').read_text())
+        self.assertEqual(journal['phase'], 'before-hold')
+        self.assertEqual(json.loads(hold.read_text()), journal['hold'])
         self.assertIn('enabled = true', self.config_file.read_text())
 
     def test_launch_requires_the_enrolled_owner_process_tree(self):

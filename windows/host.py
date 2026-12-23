@@ -10,12 +10,14 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 from vm import gpu_devices, request_guest_cancel
 
 STATE = Path('/var/lib/mesh-windows')
 CONFIG = Path('/etc/mesh-windows/host.json')
+HOLD = CONFIG.with_name('admission-hold')
 PCI = Path('/sys/bus/pci/devices')
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 
@@ -25,14 +27,20 @@ def command(*args, **kwargs):
                           capture_output=True, text=True, **kwargs).stdout
 
 
-def save(path, value):
+def save(path, value, *, mode=None):
     temporary = path.with_suffix('.new')
     with temporary.open('w') as stream:
         json.dump(value, stream, indent=2)
+        if mode is not None:
+            os.fchmod(stream.fileno(), mode)
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
-    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
     finally:
@@ -60,6 +68,42 @@ def conditional_admission(config, enabled, snapshot, *, check_only=False):
             type(value['mtime_ns']) is not int or value['mtime_ns'] < 0):
         raise ValueError('scheduler returned an invalid conditional admission receipt')
     return [value['sha256'], value['mtime_ns']]
+
+
+def publish_hold(config, token):
+    parent = HOLD.parent.stat()
+    if parent.st_uid != 0 or parent.st_mode & 0o022:
+        raise ValueError('admission hold directory must be root-owned and not writable by jobs')
+    if os.path.lexists(HOLD):
+        raise ValueError('host already has a Windows GPU admission hold')
+    save(HOLD, token, mode=0o644)
+    expected = 'Windows GPU hold acknowledged: ' + token
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status = jy(config, 'status')
+        if 'not connected' not in status and any(line.strip() == expected for line in status.splitlines()):
+            return
+        time.sleep(1)
+    raise RuntimeError('JY and Pilot did not acknowledge the Windows GPU admission hold')
+
+
+def finish_hold(journal):
+    try:
+        actual = json.loads(HOLD.read_text())
+    except FileNotFoundError:
+        pass
+    else:
+        if actual != journal['hold']:
+            raise RuntimeError('Windows GPU admission hold belongs to another reservation')
+    journal['phase'] = 'recovered'
+    journal['state'] = 'restored'
+    journal.pop('error', None)
+    save(STATE / 'active.json', journal)
+    save(STATE / 'last.json', journal)
+    HOLD.unlink(missing_ok=True)
+    sync_directory(HOLD.parent)
+    (STATE / 'active.json').unlink()
+    return journal
 
 
 def owner_identity(pid, proc=Path('/proc')):
@@ -179,8 +223,8 @@ def acquire(config, args):
     implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     if getattr(args, 'expected_host_sha256', None) != implementation:
         raise ValueError('installed host helper does not match the admitted recipe')
-    if (STATE / 'active.json').exists():
-        raise ValueError('host has an unreconciled GPU journal')
+    if (STATE / 'active.json').exists() or os.path.lexists(HOLD):
+        raise ValueError('host has an unreconciled GPU journal or admission hold')
     before_pause = digest(config['jy_config'])
     settings = Path(config['jy_config']).read_text()
     if digest(config['jy_config']) != before_pause:
@@ -196,8 +240,6 @@ def acquire(config, args):
             raise ValueError('VM work must be a fresh lease directory under an approved scratch root')
     group, devices = gpu_devices(config['backend'], args.gpu, require_vfio=False)
     native_probe(config)
-    # Probe both CLI and daemon support before creating a journal or touching PCI.
-    conditional_admission(config, False, before_pause, check_only=True)
     bindings = {bdf: (PCI / bdf / 'driver').resolve().name
                 if (PCI / bdf / 'driver').is_symlink() else None for bdf in devices}
     if any(driver == 'vfio-pci' for driver in bindings.values()):
@@ -205,13 +247,13 @@ def acquire(config, args):
     journal = {'schema': 1, 'lease': args.lease, 'gpu': args.gpu, 'group': group,
                'owner': owner, 'deadline': time.time() + 7200, 'bindings': bindings,
                'services': [], 'consoles': [], 'state': 'acquiring',
-               'phase': 'before-pause', 'config_before_pause': before_pause}
+               'phase': 'before-hold', 'hold': uuid.uuid4().hex}
     if work:
         journal['work'] = str(work)
     save(STATE / 'active.json', journal)
-    # Persist scheduler quarantine before the first host/device mutation. The
-    # paused setting survives reboot; a job trap is not the recovery mechanism.
-    journal['paused_config'] = conditional_admission(config, False, before_pause)
+    publish_hold(config, journal['hold'])
+    if verify_reservation(config, args) != owner:
+        raise RuntimeError('reservation owner changed while fencing new jobs')
     journal['phase'] = 'paused'
     save(STATE / 'active.json', journal)
     command('modprobe', 'vfio-pci')
@@ -341,6 +383,17 @@ def verify_amd_release(config, journal):
 
 
 def restore(config, journal):
+    held = 'hold' in journal
+    if held and journal.get('phase') == 'recovered':
+        return finish_hold(journal)
+    if held and journal.get('phase') == 'before-hold':
+        if not bindings_restored(journal):
+            raise RuntimeError('interrupted acquisition changed PCI before the hold was acknowledged')
+        native_probe(config)
+        collect_and_remove_work(config, journal)
+        return finish_hold(journal)
+    if held and json.loads(HOLD.read_text()) != journal['hold']:
+        raise RuntimeError('Windows GPU admission hold belongs to another reservation')
     if (journal.get('phase') == 'before-pause' and 'paused_config' not in journal and
             digest(config['jy_config']) == journal.get('config_before_pause')):
         if not bindings_restored(journal):
@@ -351,7 +404,7 @@ def restore(config, journal):
         save(STATE / 'last.json', journal)
         (STATE / 'active.json').unlink()
         return journal
-    unchanged = digest(config['jy_config']) == journal.get('paused_config')
+    unchanged = held or digest(config['jy_config']) == journal.get('paused_config')
     if not unchanged:
         jy(config, 'off')
     ids = command('docker', 'ps', '-aq', '--filter', 'label=mesh.windows.lease=' + journal['lease']).split()
@@ -378,6 +431,10 @@ def restore(config, journal):
         Path(path).write_text('1')
     for service in journal['services']:
         command('systemctl', 'start', service)
+    if held:
+        collect_and_remove_work(config, journal)
+        return finish_hold(journal)
+    # A legacy pause still requires its original scheduler receipt.
     # An operator's intervening change wins. Preserve quarantine instead of
     # implicitly clearing a newly requested pause/drain or changing quotas.
     if not unchanged or digest(config['jy_config']) != journal.get('paused_config'):
